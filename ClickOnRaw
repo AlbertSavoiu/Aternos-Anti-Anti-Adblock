@@ -1,0 +1,88 @@
+// ==UserScript==
+// @name         Aternos Anti-Anti-Adblock
+// @namespace    aternos-anti-anti-adblock
+// @version      0.7.0
+// @description  Removes the Aternos "You are using an adblocker!" screen. Use together with uBlock Origin.
+// @match        https://aternos.org/*
+// @run-at       document-start
+// @grant        none
+// @license      MIT
+// ==/UserScript==
+ 
+// The detector is a base64 data: <script> that also wires up the Start button, so it can't be removed, and hiding
+// the overlay afterwards trips an anti-tamper freeze. Instead it is swapped for a patched copy before it runs.
+// If no pattern matches (Aternos changed the code), the original runs untouched.
+(() => {
+    'use strict';
+ 
+    const TAG = '[Aternos Anti-Anti-Adblock]';
+    const PREFIX = 'data:text/javascript;base64,';
+    const ID = '[A-Za-z_$][\\w$]*';
+ 
+    // Every build shows the overlay from one function, `activate(){if(detected){…}done=K[j]}`, called on load and by
+    // every delayed check. Rewriting `if(detected)` to `if(detected=!1)` skips the overlay but keeps the rest intact.
+    function patch(code) {
+        // Build A: function activate(){…}, found via its load-time call  F(a=K[i],b=K[i]);try{F(activate(),a=K[j])
+        const call = new RegExp(
+            `(${ID})\\((${ID})=(${ID})\\[[^\\]]+\\],${ID}=\\3\\[[^\\]]+\\]\\);try\\{\\1\\((${ID})\\(\\),\\2=\\3\\[`
+        ).exec(code);
+        const heads = [
+            call && `function ${call[4].replaceAll('$', '\\$')}\\(\\)`,
+            // Build B: first method of an object literal  F=void 0x0,M={activate:function(){…},…}
+            `=void 0x0,${ID}=\\{${ID}:function\\(\\)`,
+        ];
+        for (const head of heads) {
+            const patched = head && code.replace(new RegExp(`(${head}\\{if\\(${ID})(\\)\\{)`), '$1=!1$2');
+            if (patched && patched !== code) return patched;
+        }
+    }
+ 
+    // Short SHA-256 of the decoded source; the same build always gives the same value.
+    async function fingerprint(code) {
+        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
+        return [...new Uint8Array(hash).slice(0, 4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+ 
+    let patched = false;
+    const unrecognized = [];
+ 
+    new MutationObserver((mutations) => {
+        for (const { addedNodes } of mutations) {
+            for (const script of addedNodes) {
+                if (!(script instanceof HTMLScriptElement) || !script.src.startsWith(PREFIX)) continue;
+                let code;
+                try {
+                    code = atob(script.src.slice(PREFIX.length));
+                } catch {
+                    continue; // invalid base64
+                }
+                const patchedCode = patch(code);
+                if (!patchedCode) {
+                    unrecognized.push(code);
+                    continue;
+                }
+                const replacement = document.createElement('script');
+                replacement.textContent = patchedCode;
+                script.type = 'javascript/blocked';
+                script.replaceWith(replacement);
+                patched = true;
+                fingerprint(code).then((fp) => console.debug(TAG, `detector patched (build ${fp})`));
+            }
+        }
+    }).observe(document, { childList: true, subtree: true });
+ 
+    window.addEventListener('load', () => setTimeout(async () => {
+        if (patched || !/You are using an adblocker/i.test(document.body.innerText)) return;
+        console.warn(TAG, 'detector not recognized; this script needs an update');
+        for (const code of unrecognized) {
+            const candidates = [...code.matchAll(new RegExp(`(function ${ID}\\(\\)|${ID}:function\\(\\))\\{if\\(${ID}\\)\\{`, 'g'))]
+                .map((m) => code.slice(Math.max(0, m.index - 100), m.index + m[0].length + 40));
+            console.warn(TAG, {
+                build: await fingerprint(code),
+                length: code.length,
+                candidates,
+                source: URL.createObjectURL(new Blob([code], { type: 'text/plain' })),
+            });
+        }
+    }, 5000));
+})();
